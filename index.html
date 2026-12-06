@@ -735,6 +735,81 @@ function mergeMRZ(a, b) {
   if ((!m.personal || m.personal.length < 9) && b.personal) m.personal = b.personal;
   return m;
 }
+/* ---------- visual zone (printed Vietnamese text) — only values that can be verified ---------- */
+let vieWorker = null;
+async function getVieWorker() {
+  if (vieWorker) return vieWorker;
+  if (!window.Tesseract) await loadScript(TESS_URL);
+  vieWorker = await Tesseract.createWorker('vie+eng', 1, { logger: m => { if (m.status === 'recognizing text') setStatus(`Đang đọc chữ tiếng Việt trên hộ chiếu… ${Math.round(m.progress * 100)}%`); } });
+  return vieWorker;
+}
+const deaccent = s => s.normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/đ/g, 'd').replace(/Đ/g, 'D');
+const squash = s => deaccent(s).toUpperCase().replace(/[^A-Z]/g, '');
+function lev(a, b) {
+  const d = Array.from({ length: a.length + 1 }, (_, i) => [i]);
+  for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++)
+    d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+  return d[a.length][b.length];
+}
+const PROVINCES = ['An Giang', 'Bà Rịa - Vũng Tàu', 'Bắc Giang', 'Bắc Kạn', 'Bạc Liêu', 'Bắc Ninh', 'Bến Tre', 'Bình Định', 'Bình Dương', 'Bình Phước', 'Bình Thuận', 'Cà Mau', 'Cần Thơ', 'Cao Bằng', 'Đà Nẵng', 'Đắk Lắk', 'Đắk Nông', 'Điện Biên', 'Đồng Nai', 'Đồng Tháp', 'Gia Lai', 'Hà Giang', 'Hà Nam', 'Hà Nội', 'Hà Tĩnh', 'Hà Tây', 'Hải Dương', 'Hải Phòng', 'Hậu Giang', 'Hòa Bình', 'Hưng Yên', 'Khánh Hòa', 'Kiên Giang', 'Kon Tum', 'Lai Châu', 'Lâm Đồng', 'Lạng Sơn', 'Lào Cai', 'Long An', 'Nam Định', 'Nghệ An', 'Ninh Bình', 'Ninh Thuận', 'Phú Thọ', 'Phú Yên', 'Quảng Bình', 'Quảng Nam', 'Quảng Ngãi', 'Quảng Ninh', 'Quảng Trị', 'Sóc Trăng', 'Sơn La', 'Tây Ninh', 'Thái Bình', 'Thái Nguyên', 'Thanh Hóa', 'Thừa Thiên Huế', 'Tiền Giang', 'Hồ Chí Minh', 'Trà Vinh', 'Tuyên Quang', 'Vĩnh Long', 'Vĩnh Phúc', 'Yên Bái']
+  .map(n => ({ n, k: squash(n) })).sort((a, b) => b.k.length - a.k.length);
+const findProvince = s => { const q = squash(s); return (PROVINCES.find(p => q.includes(p.k)) || {}).n; };
+const VN_UP = /^[A-ZĐÀÁẢÃẠĂẰẮẲẴẶÂẦẤẨẪẬÈÉẺẼẸÊỀẾỂỄỆÌÍỈĨỊÒÓỎÕỌÔỒỐỔỖỘƠỜỚỞỠỢÙÚỦŨỤƯỪỨỬỮỰỲÝỶỸỴ]{1,7}$/;
+const NOT_NAME = /^(VIỆT|VIET|NAM|VIETNAMESE|CỘNG|HÒA|HỘI|CHỦ|NGHĨA|PASSPORT|HỘ|CHIẾU|VNM|P|M|F|NỮ)$/;
+// MRZ line 1 name ("P<VNMDUONG<<THANH<DUC<<<…"), tolerant to a garbled country code.
+function mrzNameFrom(text) {
+  for (const raw of text.split('\n')) {
+    const mm = raw.replace(/\s+/g, '').toUpperCase().match(/P.?[A-Z0-9]{3}([A-Z]+(?:<{1,2}[A-Z]+)*)<{3,}/);
+    if (mm) { const [sur, giv = ''] = mm[1].split(/<</); return (sur + ' ' + giv.replace(/</g, ' ')).trim(); }
+  }
+  return null;
+}
+function parseVisual(text, m) {
+  const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
+  const out = {};
+  out.mrzName = (m && m.name) || mrzNameFrom(text);
+  // Name: a run of ≥2 Vietnamese upper-case words that matches the MRZ name once accents are removed.
+  const mrzName = out.mrzName ? squash(out.mrzName) : '';
+  let best = null;
+  const labelAt = lines.findIndex(l => /Fulls*n|Họ và tên/i.test(l));
+  let underLabel = null;
+  for (const [li, l] of lines.entries()) {
+    if (/CỘNG|SOCIALIST|REPUBLIC|Quốc tịch|Nationality/i.test(l)) continue;
+    const toks = l.split(/\s+/);
+    for (let i = 0; i < toks.length; i++) {
+      let j = i; while (j < toks.length && VN_UP.test(toks[j])) j++;
+      const run = toks.slice(i, j).filter(t => !NOT_NAME.test(t));
+      if (run.length >= 2 && run.length === j - i) {
+        const cand = run.join(' '), dist = mrzName ? lev(squash(cand), mrzName) : 99;
+        if (!best || dist < best.dist) best = { cand, dist };
+        if (labelAt >= 0 && li > labelAt && li <= labelAt + 2 && !underLabel) underLabel = cand;
+      }
+      if (j > i) i = j - 1;
+    }
+  }
+  if (best && mrzName && best.dist <= Math.max(2, Math.floor(mrzName.length / 5))) out.fullName = best.cand;
+  // no MRZ name to check against: accept the upper-case line printed right under the "Full name" label
+  else if (!mrzName && underLabel) out.fullName = underLabel;
+  // Place of birth: a province name on the line(s) after the "Nơi sinh / Place of birth" label.
+  // anchor on the label, or on the line printing the birth date (the province is printed beside it)
+  let pi = m && m.dob ? lines.findIndex(l => l.includes(m.dob)) : -1;
+  if (pi < 0) pi = lines.findIndex(l => /Nơi sinh|Place of|Date o.? ?b/i.test(l));
+  if (pi >= 0) for (const l of lines.slice(Math.max(0, pi - 1), pi + 3)) { const p = findProvince(l.replace(/.*(Place of b\w*|Nơi sinh)/i, '')); if (p) { out.pob = p; break; } }
+  // Issue date: a complete date that is neither the birth nor the expiry date, 4–11 years before expiry.
+  if (m && m.expiry) {
+    const expY = +m.expiry.slice(6);
+    for (const [, d, mo, y] of text.matchAll(/\b(\d{2})\/(\d{2})\/(\d{4})\b/g)) {
+      const v = `${d}/${mo}/${y}`;
+      if (v !== m.dob && v !== m.expiry && +y >= expY - 11 && +y <= expY - 4 && +d <= 31 && +mo <= 12) { out.passportIssue = v; break; }
+    }
+  }
+  // Place of issue
+  const all = squash(text);
+  if (all.includes('XUATNHAPCANH')) out.passportCity = 'Cục Quản lý xuất nhập cảnh';
+  else { const ci = all.indexOf('CONGAN'); if (ci >= 0) { const p = findProvince(all.slice(ci + 6, ci + 30)); if (p) out.passportCity = 'Công an ' + p; } }
+  return out;
+}
 async function runOcr() {
   if (cur < 0) { toast('Hãy thêm ảnh trang thông tin hộ chiếu trước.'); return; }
   const btn = $('btnOcr'); btn.disabled = true;
@@ -751,6 +826,8 @@ async function runOcr() {
       const { data } = await worker.recognize(c);
       found = parseMRZ(data.text);
       if (found) {
+        const ml = (data.lines || []).filter(l => (l.text.match(/</g) || []).length >= 4);
+        if (ml.length) found.box = { x0: Math.min(...ml.map(l => l.bbox.x0)) / c.width, x1: Math.max(...ml.map(l => l.bbox.x1)) / c.width, y0: Math.min(...ml.map(l => l.bbox.y0)) / c.height };
         if (extra) { im.rot = rot; fit(); }
         if (mrzScore(found) < 4) {
           setStatus('Đã thấy mã MRZ, đang đọc lại vùng mã cho chính xác…');
@@ -767,13 +844,36 @@ async function runOcr() {
       }
     }
     if (!found) { setStatus('Không đọc được mã MRZ. Thử xoay ảnh cho thẳng, chụp rõ hơn, hoặc nhập tay.', 'err'); return; }
-    applyMRZ(found);
+    // second pass: printed Vietnamese text (name with diacritics, place of birth, issue date/place)
+    let vis = {};
+    try {
+      setStatus('Đang tải bộ đọc tiếng Việt…');
+      const vw = await getVieWorker();
+      let c = rotatedCanvas(im.img, im.rot);
+      if (c.width < 2600) { const s = 2600 / c.width, u = document.createElement('canvas'); u.width = c.width * s; u.height = c.height * s; u.getContext('2d').drawImage(c, 0, 0, u.width, u.height); c = u; }
+      // 1) only the printed text area (right of the photo, above the MRZ): far less background noise
+      let text = '';
+      const b = found.box;
+      if (b) {
+        const W = (b.x1 - b.x0) * c.width, left = Math.max(0, b.x0 * c.width + 0.2 * W), top = Math.max(0, b.y0 * c.height - 0.62 * W);
+        const rect = { left: Math.round(left), top: Math.round(top), width: Math.round(Math.min(c.width - left, 0.82 * W)), height: Math.round(b.y0 * c.height - top) };
+        if (rect.width > 50 && rect.height > 50) text = (await vw.recognize(c, { rectangle: rect })).data.text;
+      }
+      vis = parseVisual(text, found);
+      // 2) whole image as a fallback when something is still missing
+      if (!vis.fullName || !vis.pob || !vis.passportIssue) vis = parseVisual(text + String.fromCharCode(10) + (await vw.recognize(c)).data.text, found);
+    } catch (e) { console.warn('visual zone', e); }
+    applyMRZ(found, vis);
   } catch (e) { console.error(e); setStatus(e.message, 'err'); }
   finally { btn.disabled = false; }
 }
-function applyMRZ(m) {
+function applyMRZ(m, vis = {}) {
   const put = (id, v) => { if (!v) return; state[id] = v; autoFilled.add(id); };
-  put('fullName', m.name);
+  if (!m.name && vis.mrzName) m.name = vis.mrzName;
+  put('fullName', vis.fullName || m.name);
+  put('pob', vis.pob);
+  put('passportCity', vis.passportCity);
+  if (vis.passportIssue) put('passportIssue', vis.passportIssue);
   put('passportNo', m.passportNo);
   put('dob', m.dob);
   put('passportExpiry', m.expiry);
@@ -781,10 +881,10 @@ function applyMRZ(m) {
   if (m.personal && m.personal.length >= 9) put('idNumber', m.personal);
   if (m.nat === 'VNM') { put('nationality', 'Việt Nam'); put('passportCountry', 'Việt Nam'); }
   // Vietnamese passports are valid 10 years: issue date = expiry − 10 years (estimate)
-  const [d, mo, y] = m.expiry.split('/'); if (!state.passportIssue) put('passportIssue', `${d}/${mo}/${+y - 10}`);
+  const [d, mo, y] = m.expiry.split('/'); const issueEst = !vis.passportIssue && !state.passportIssue; if (issueEst) put('passportIssue', `${d}/${mo}/${+y - 10}`);
   save(); renderForm();
   const bad = Object.entries(m.ok).filter(([, v]) => !v).map(([k]) => ({ doc: 'số hộ chiếu', dob: 'ngày sinh', exp: 'ngày hết hạn' }[k]));
-  setStatus(`Đã điền tự động ${autoFilled.size} mục (ô màu vàng). ` + (m.name ? 'Họ tên trong MRZ không có dấu – hãy sửa lại có dấu.' : 'Họ tên chưa đọc rõ – hãy nhập tay (có dấu).') + (bad.length ? ` Cần kiểm tra kỹ: ${bad.join(', ')}.` : ''), bad.length ? 'err' : 'ok');
+  setStatus(`Đã điền tự động ${autoFilled.size} mục (ô màu vàng). ` + (vis.fullName ? '' : m.name ? 'Họ tên lấy từ mã MRZ nên không có dấu – hãy sửa lại có dấu. ' : 'Họ tên chưa đọc rõ – hãy nhập tay (có dấu). ') + (issueEst ? 'Ngày cấp là ước tính (hạn − 10 năm). ' : '') + (vis.pob ? '' : 'Nơi sinh chưa đọc được. ') + (bad.length ? ` Cần kiểm tra kỹ: ${bad.join(', ')}.` : ''), bad.length ? 'err' : 'ok');
 }
 /* ---------- reading documents with Claude (hosted version) ---------- */
 const samplerP = HOSTED && window.claude && window.claude.use ? window.claude.use('sample').catch(() => null) : Promise.resolve(null);
